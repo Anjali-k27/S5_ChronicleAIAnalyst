@@ -1,21 +1,8 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
 ║  CHRONICLE — api.py                                              ║
-║  Session 12.3: Real MCP Servers + Async 202 Job Queue            ║
+║  Session 12.2: Streaming Agentic Outputs                         ║
 ╚══════════════════════════════════════════════════════════════════╝
-
-Changes in Session 12.3 (additions only — nothing removed):
-  - POST /analyze/async: returns 202 + job_id in <100ms, schedules
-    run_chronicle_analysis() via FastAPI BackgroundTasks. Solves the
-    29s API Gateway ceiling now that real MCP servers + 5 sequential
-    Gemini calls make a full analysis take 60-90s.
-  - GET /analyze/jobs/{job_id}: polls job_store for live progress —
-    active_node moves through all 5 agents, then final_result appears.
-  - Idempotency: identical (question, data_sources) within a job's
-    lifetime returns the SAME job_id instead of spawning a duplicate
-    analysis — protects against retry storms from clients that see
-    a slow 202 ack and resend.
-  - GET /health: session → "12.3", async_job_queue capability enabled.
 
 Changes in Session 12.2 (additions only — nothing removed):
   - POST /analyze/stream: replaces the 501 stub with a live SSE stream —
@@ -38,12 +25,11 @@ Changes in Session 12.1 (additions only — nothing removed):
 # ── Imports (Session 12.1) ────────────────────────────────────────
 import time
 import uuid
-import hashlib
 import logging
 import os
 import asyncio   # S12.2: keepalive timeout on the SSE event stream
 from contextlib import asynccontextmanager
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import uvicorn
@@ -77,20 +63,11 @@ from agent import (
     # S12.2 — new
     chronicle_stream_events,
     NODE_LABELS,
-    # S12.3 — new
-    run_chronicle_analysis,
 )
 from stream_schemas import (
     ErrorStreamEvent,
     to_sse_frame,
     keepalive_frame,
-)
-from job_store import (
-    JobAcceptedResponse,
-    JobRecord,
-    JobStatus,
-    read_job,
-    write_job,
 )
 
 logging.basicConfig(
@@ -146,9 +123,9 @@ app = FastAPI(
     title="Chronicle API",
     description=(
         "Local-first personal AI analyst. "
-        "Session 12.3 — Real MCP Servers + Async 202 Job Queue."
+        "Session 12.2 — Streaming Agentic Outputs."
     ),
-    version="12.3.0",
+    version="12.2.0",
     lifespan=lifespan,
 )
 
@@ -170,8 +147,8 @@ async def root():
 @app.get("/health")
 async def health():
     """
-    Session 12.3 update: session → "12.3", async_job_queue capability
-    enabled now that job_store.py + run_chronicle_analysis() exist.
+    Session 12.2 update: session → "12.2", sse_streaming and
+    mid_stream_mcp_tool_calls capabilities added.
     """
     budget     = calculate_tiered_vram_budget()
     cost       = calculate_monthly_gpu_cost()
@@ -184,8 +161,8 @@ async def health():
     )
     return {
         "status":    "ok",
-        "session":   "12.3",
-        "version":   "12.3.0",
+        "session":   "12.2",
+        "version":   "12.2.0",
         "uptime_s":  uptime_s,
         "oom_safe":  oom["all_safe"],
         "agents": {
@@ -226,8 +203,7 @@ async def health():
             "fastapi_lifespan_graph_compile",    # S12.1
             "sse_streaming",                     # S12.2
             "mid_stream_mcp_tool_calls",         # S12.2
-            "async_job_queue",                   # S12.3
-            "real_mcp_servers",                  # S12.3
+            # "async_job_queue",                 # S12.3 — not yet
         ],
     }
 
@@ -399,121 +375,6 @@ async def analyze_stream(request: Request, body: AnalysisRequest):
     )
 
 
-# ── Async Job Queue (Session 12.3) ────────────────────────────────
-
-def make_idempotency_key(request: AnalysisRequest) -> str:
-    """
-    Same question + same sources -> same key -> same job_id returned.
-    Protects against ghost analyses when a client retries a POST after
-    a slow ack (or a proxy timeout) without knowing the first one landed.
-    Introduced: Session 12.3. Permanent.
-    """
-    raw = f"{request.question}|{'|'.join(sorted(request.data_sources))}"
-    return hashlib.sha256(raw.encode()).hexdigest()[:16]
-
-
-# In-memory idempotency map: key -> job_id (production: Redis key, 24h TTL)
-_idempotency_map: dict[str, str] = {}
-
-
-@app.post("/analyze/async", status_code=202, response_model=JobAcceptedResponse)
-async def analyze_async(
-    request:          AnalysisRequest,
-    background_tasks: BackgroundTasks,
-) -> JobAcceptedResponse:
-    """
-    Session 12.3: 202 Accepted async analysis submission.
-
-    Returns in <100ms regardless of how long the underlying Chronicle
-    analysis takes — real MCP servers + 5 sequential Gemini calls
-    (2 of which make a mid-reasoning MCP fetch on top) routinely run
-    60-90 seconds, well past most gateway timeouts (AWS API Gateway's
-    29s ceiling among them). The client polls GET /analyze/jobs/{job_id}
-    instead of holding the connection open.
-
-    WHY write_job() BEFORE background_tasks.add_task():
-        If the background task starts before the record exists, a
-        client polling immediately after the 202 can race the worker
-        and see a 404 for a job that is, in fact, running.
-
-    WHY the idempotency check:
-        A client that saw a slow ack (or a proxy that timed out on ITS
-        OWN 30s budget) may resend the identical question. Without this
-        check that spawns a second full LangGraph run — two Ingestion
-        Agents hitting the same 5 MCP servers, two sets of Gemini calls,
-        for one logical request.
-    """
-    if not hasattr(app.state, "graph"):
-        raise HTTPException(status_code=503, detail="Chronicle graph not initialised. Check /health/ready.")
-
-    idem_key = make_idempotency_key(request)
-    if idem_key in _idempotency_map:
-        existing_job_id = _idempotency_map[idem_key]
-        existing = await read_job(existing_job_id)
-        if existing and existing.status not in (JobStatus.FAILED, JobStatus.CANCELLED):
-            log.info(f"Duplicate submission detected, returning existing job: {existing_job_id}")
-            return JobAcceptedResponse(
-                job_id=existing_job_id,
-                ticket_id=existing_job_id,
-                analysis_id=existing.analysis_id,
-                poll_url=f"/analyze/jobs/{existing_job_id}",
-            )
-
-    job_id      = str(uuid.uuid4())
-    analysis_id = str(uuid.uuid4())
-
-    record = JobRecord(
-        job_id=job_id, ticket_id=job_id, analysis_id=analysis_id, question=request.question,
-    )
-
-    # CRITICAL: write the record before scheduling the task — see docstring.
-    await write_job(record)
-    _idempotency_map[idem_key] = job_id
-
-    background_tasks.add_task(
-        run_chronicle_analysis,
-        job_id,
-        job_id,
-        app.state.graph,
-        request,
-        analysis_id,
-    )
-
-    log.info(f"Analysis queued: job_id={job_id} analysis_id={analysis_id}")
-
-    return JobAcceptedResponse(
-        job_id=job_id, ticket_id=job_id, analysis_id=analysis_id, poll_url=f"/analyze/jobs/{job_id}",
-    )
-
-
-@app.get("/analyze/jobs/{job_id}")
-async def get_job_status(job_id: str) -> dict:
-    """
-    Session 12.3: job status polling endpoint.
-
-    404 = job_id has never been seen. 200 = job exists, inspect `status`.
-    Stale detection: a job stuck in "processing" with no heartbeat for
-    over 90 seconds means the worker crashed mid-analysis (process
-    restart, uncaught exception outside the try/except in
-    run_chronicle_analysis, etc.) — reported as failed rather than left
-    to poll forever.
-    """
-    record = await read_job(job_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail=f"Job {job_id} not found.")
-
-    if (
-        record.status == JobStatus.PROCESSING
-        and record.last_heartbeat_ms is not None
-        and (time.time() * 1000 - record.last_heartbeat_ms) > 90_000
-    ):
-        record.status = JobStatus.FAILED
-        record.error_message = "Worker heartbeat timeout — analysis stalled."
-        await write_job(record)
-
-    return record.model_dump()
-
-
 # ── S11.1/S11.2/S11.3 endpoints preserved exactly ─────────────────
 
 @app.get("/vram-budget")
@@ -665,7 +526,7 @@ async def health_ready():
 # ── Server Entry Point ────────────────────────────────────────────
 
 if __name__ == "__main__":
-    print("\n  Chronicle API — Session 12.3")
+    print("\n  Chronicle API — Session 12.2")
     print("  Starting on http://localhost:8000")
     print("  Swagger UI: http://localhost:8000/docs\n")
     uvicorn.run(app, host="0.0.0.0", port=8000, reload=False)

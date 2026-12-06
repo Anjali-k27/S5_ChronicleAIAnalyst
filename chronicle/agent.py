@@ -1,25 +1,8 @@
 """
 ╔══════════════════════════════════════════════════════════════════╗
 ║  CHRONICLE — agent.py                                            ║
-║  Session 12.3: Real MCP Servers + Async 202 Job Queue            ║
+║  Session 12.2: Streaming Agentic Outputs                         ║
 ╚══════════════════════════════════════════════════════════════════╝
-
-Changes in Session 12.3 (all additions — nothing removed):
-  - mcp_servers/: 5 standalone FastAPI processes (ports 3001-3005),
-    one per Chronicle data source, speaking JSON-RPC 2.0 over /mcp.
-    MCPClientPool.fetch_source() now has something real to call —
-    previously every call silently fell back to CHRONICLE_CALIBRATION_DATASET.
-  - job_store.py: JobStatus enum, JobRecord, JobAcceptedResponse,
-    write_job()/read_job()/update_status() — the async job state machine.
-  - run_chronicle_analysis(): background worker that drives the same
-    build_chronicle_graph() swarm via graph.astream(), writing job
-    status at every node transition. Scheduled by FastAPI BackgroundTasks
-    from POST /analyze/async so the HTTP response returns in <100ms
-    regardless of how long the underlying analysis takes.
-  - run_session_verification(): EXTENDED with 3 new S12.3 checks
-    (job_store round-trip, run_chronicle_analysis is async, full async
-    job lifecycle reaches status=completed). The 5 S12.2 checks are
-    unchanged.
 
 Changes in Session 12.2 (all additions — nothing removed):
   - ChronicleState: gains tool_calls / tool_results accumulator fields
@@ -1879,272 +1862,11 @@ def run_session_verification() -> dict:
     }
 
 
-# ── Async Job Queue — Background Worker (Session 12.3) ────────────
-
-async def run_chronicle_analysis(
-    job_id:      str,
-    ticket_id:   str,
-    graph,
-    request:     "AnalysisRequest",
-    analysis_id: str,
-) -> None:
-    """
-    What it does:   Drives the same compiled Chronicle graph used by
-                    /analyze and /analyze/stream, but in the background —
-                    writing job status to job_store at every node
-                    transition instead of returning a response or
-                    streaming SSE frames.
-    When called:    Scheduled via FastAPI BackgroundTasks from
-                    POST /analyze/async, immediately after the 202
-                    response has already been sent to the client.
-    Returns:        Nothing — all output goes to job_store, polled via
-                    GET /analyze/jobs/{job_id}.
-    Introduced:     Session 12.3. Permanent.
-
-    WHY graph.astream() and not graph.ainvoke():
-        ainvoke() blocks until the whole graph finishes and returns
-        one final state — no visibility into which node is running.
-        astream(stream_mode="updates") yields a chunk after every node,
-        which is exactly what update_status(active_node=...) needs to
-        make /analyze/jobs/{job_id} show live progress instead of a
-        single queued -> completed jump.
-
-    WHY this can take 60-90 seconds now:
-        Once mcp_servers/ are running, ingestion pulls real HTTP
-        responses from 5 processes, and pattern/brutality make a
-        mid-reasoning MCP call on top of their Gemini call. Multiply
-        five sequential Gemini round-trips by real network I/O and a
-        single request can comfortably blow past API Gateway's 29s
-        ceiling — which is the whole reason this function exists.
-    """
-    from job_store import JobStatus, update_status
-
-    try:
-        await update_status(
-            job_id, JobStatus.PROCESSING,
-            active_node="ingestion",
-            partial_result="Pulling data from MCP sources...",
-        )
-
-        initial_state = build_initial_state(request, analysis_id)
-        accum: dict = dict(initial_state)
-        prev_node: Optional[str] = None
-
-        async for chunk in graph.astream(initial_state, stream_mode="updates"):
-            for node_name, node_update in chunk.items():
-                if not isinstance(node_update, dict):
-                    continue
-                accum.update(node_update)
-
-                if node_name in AGENT_NODES and node_name != prev_node:
-                    prev_node = node_name
-                    await update_status(
-                        job_id, JobStatus.PROCESSING,
-                        active_node=node_name,
-                        partial_result=f"{NODE_LABELS.get(node_name, node_name)} running...",
-                    )
-
-        final_brief = accum.get("final_brief", "")
-        if final_brief:
-            await update_status(
-                job_id, JobStatus.COMPLETED,
-                active_node=None,
-                final_result=final_brief,
-                correlations=accum.get("correlations", []),
-                honest_analysis=accum.get("honest_analysis", ""),
-                confidence=float(accum.get("confidence", 0.75)),
-                sources_used=list(accum.get("raw_data", {}).keys()),
-            )
-        else:
-            await update_status(
-                job_id, JobStatus.FAILED,
-                error_message="Graph completed but no final_brief was produced.",
-            )
-
-    except Exception as exc:
-        await update_status(
-            job_id, JobStatus.FAILED,
-            error_message=f"{type(exc).__name__}: analysis pipeline error",
-        )
-
-
-# ── Session Verification (Session 12.3 — EXTENDED) ────────────────
-
-def run_session_verification() -> dict:
-    """
-    ┌─────────────────────────────────────────────────────────────┐
-    │  SESSION 12.3 — VERIFICATION TEST                            │
-    ├─────────────────────────────────────────────────────────────┤
-    │  Checks 1-5 (Session 12.2, unchanged):                       │
-    │    - chronicle_stream_events() yields at least 5 events      │
-    │    - StreamStartEvent is the first event emitted             │
-    │    - AgentHandoffEvent emitted for each of 5 agents          │
-    │    - FinalAnswerEvent is the last event (final=True)         │
-    │    - to_sse_frame() produces correct double-newline format   │
-    │  Checks 6-8 (Session 12.3, new):                              │
-    │    - job_store write_job/read_job/update_status round-trips  │
-    │    - run_chronicle_analysis() is an async function            │
-    │    - a full async job reaches status=completed with a        │
-    │      non-empty final_result and active_node cleared          │
-    └─────────────────────────────────────────────────────────────┘
-    """
-    import inspect
-    from stream_schemas import (
-        StreamStartEvent, AgentHandoffEvent, FinalAnswerEvent,
-        ToolCallEvent, ToolResultEvent, to_sse_frame,
-    )
-    from job_store import JobStatus, JobRecord, write_job, read_job
-
-    checks = []
-    start  = time.monotonic()
-
-    async def collect_events():
-        pool  = MCPClientPool()
-        graph = build_chronicle_graph(pool)
-        req   = AnalysisRequest(
-            question="What patterns exist in my personal data?",
-            data_sources=["spotify", "finance", "fitness", "github", "journal"],
-        )
-        state     = build_initial_state(req, "verify-s122")
-        events    = []
-        wall_st   = time.time()
-        async for evt in chronicle_stream_events(graph, state, "verify-s122", wall_st):
-            events.append(evt)
-        return events
-
-    try:
-        events = asyncio.run(collect_events())
-    except Exception as e:
-        checks.append({"label": "chronicle_stream_events() runs", "passed": False, "note": str(e)})
-        duration_ms = round((time.monotonic() - start) * 1000)
-        return {"passed": False, "checks": checks, "summary": f"0/{8} checks passed in {duration_ms}ms", "duration_ms": duration_ms}
-
-    # CHECK 1: First event is stream_start
-    first_ok = bool(events) and events[0].event_type == "stream_start"
-    checks.append({
-        "label":  "First event is StreamStartEvent",
-        "passed": first_ok,
-        "note":   f"First event type: {events[0].event_type if events else 'no events'}",
-    })
-
-    # CHECK 2: 5 agent_handoff events (one per Chronicle node)
-    handoffs   = [e for e in events if e.event_type == "agent_handoff"]
-    handoff_ok = len(handoffs) == 5
-    checks.append({
-        "label":  "5 AgentHandoffEvents emitted (one per node)",
-        "passed": handoff_ok,
-        "note":   f"Handoff events: {len(handoffs)} | agents: {[e.to_agent for e in handoffs]}",
-    })
-
-    # CHECK 3: At least 1 tool_call + 1 tool_result
-    tool_calls   = [e for e in events if e.event_type == "tool_call"]
-    tool_results = [e for e in events if e.event_type == "tool_result"]
-    tools_ok = len(tool_calls) >= 1 and len(tool_results) >= 1
-    checks.append({
-        "label":  "At least 1 ToolCallEvent + 1 ToolResultEvent emitted",
-        "passed": tools_ok,
-        "note":   f"tool_call: {len(tool_calls)} · tool_result: {len(tool_results)}",
-    })
-
-    # CHECK 4: Last event is FinalAnswerEvent with final=True and non-empty brief
-    last = events[-1] if events else None
-    final_ok = (
-        last is not None
-        and last.event_type == "final_answer"
-        and getattr(last, "final", False)
-        and bool(getattr(last, "final_brief", "").strip())
-    )
-    checks.append({
-        "label":  "Last event is FinalAnswerEvent with final=True and non-empty brief",
-        "passed": final_ok,
-        "note":   (
-            f"Last event: {last.event_type if last else 'none'} · "
-            f"final={getattr(last, 'final', None)} · "
-            f"brief length: {len(getattr(last, 'final_brief', ''))}"
-        ),
-    })
-
-    # CHECK 5: SSE frame format correct (double newline terminator)
-    test_frame = to_sse_frame(events[0]) if events else ""
-    frame_ok   = test_frame.endswith("\n\n") and "event: stream_start" in test_frame
-    checks.append({
-        "label":  "to_sse_frame() produces correct SSE wire format",
-        "passed": frame_ok,
-        "note":   f"Frame ends with double newline: {test_frame.endswith(chr(10)+chr(10))} | contains event: line: {'event:' in test_frame}",
-    })
-
-    # ── CHECK 6-8 (Session 12.3): async job queue ──────────────────
-    async def run_job_lifecycle():
-        pool  = MCPClientPool()
-        graph = build_chronicle_graph(pool)
-        req   = AnalysisRequest(
-            question="What patterns exist in my personal data?",
-            data_sources=["spotify", "finance", "fitness", "github", "journal"],
-        )
-        job_id      = "verify-s123-job"
-        analysis_id = "verify-s123-analysis"
-        before = JobRecord(job_id=job_id, ticket_id=job_id, analysis_id=analysis_id, question=req.question)
-        await write_job(before)
-        before_read = await read_job(job_id)
-        await run_chronicle_analysis(job_id, job_id, graph, req, analysis_id)
-        after = await read_job(job_id)
-        return before_read, after
-
-    try:
-        before_job, after_job = asyncio.run(run_job_lifecycle())
-    except Exception as e:
-        before_job, after_job = None, None
-        checks.append({"label": "job_store round-trip + run_chronicle_analysis()", "passed": False, "note": str(e)})
-    else:
-        # CHECK 6: job_store round-trip
-        roundtrip_ok = (
-            before_job is not None and before_job.status == JobStatus.QUEUED
-            and after_job is not None and after_job.last_heartbeat_ms is not None
-        )
-        checks.append({
-            "label":  "job_store write_job/read_job/update_status round-trip",
-            "passed": roundtrip_ok,
-            "note":   f"before.status={getattr(before_job, 'status', None)} · after.status={getattr(after_job, 'status', None)}",
-        })
-
-        # CHECK 7: run_chronicle_analysis() is async
-        worker_ok = inspect.iscoroutinefunction(run_chronicle_analysis)
-        checks.append({
-            "label":  "run_chronicle_analysis() is an async function",
-            "passed": worker_ok,
-            "note":   "Ready for BackgroundTasks scheduling" if worker_ok else "Not a coroutine function",
-        })
-
-        # CHECK 8: full async job reaches completed with non-empty final_result
-        completed_ok = (
-            after_job is not None
-            and after_job.status == JobStatus.COMPLETED
-            and bool((after_job.final_result or "").strip())
-            and after_job.active_node is None
-        )
-        checks.append({
-            "label":  "Async job reaches status=completed with non-empty final_result",
-            "passed": completed_ok,
-            "note":   f"status={getattr(after_job, 'status', None)} · final_result length={len((getattr(after_job, 'final_result', '') or ''))}",
-        })
-
-    duration_ms = round((time.monotonic() - start) * 1000)
-    passed      = sum(1 for c in checks if c["passed"])
-    total       = len(checks)
-
-    return {
-        "passed":      passed == total,
-        "checks":      checks,
-        "summary":     f"{passed}/{total} checks passed in {duration_ms}ms",
-        "duration_ms": duration_ms,
-    }
-
-
-# ── CLI Entry Point (Session 12.3 — UPDATED) ─────────────────────
+# ── CLI Entry Point (Session 12.2 — UPDATED) ─────────────────────
 
 if __name__ == "__main__":
     print("\n╔══════════════════════════════════════════════════════╗")
-    print("║  Chronicle — Session 12.3 Verification               ║")
+    print("║  Chronicle — Session 12.2 Verification               ║")
     print("╚══════════════════════════════════════════════════════╝\n")
 
     result = run_session_verification()
@@ -2156,12 +1878,33 @@ if __name__ == "__main__":
     print()
 
     if result["passed"]:
-        print("  ✓ Session 12.3 COMPLETE.")
-        print("  Start the 5 MCP servers: bash mcp_servers/start_all.sh")
-        print("  Start the API:           python api.py")
-        print("  Queue an async analysis: curl -X POST http://localhost:8000/analyze/async \\")
+        print("  ✓ Session 12.2 COMPLETE. Start the API: python api.py")
+        print("  Test the stream: curl -N -X POST http://localhost:8000/analyze/stream \\")
         print("    -H 'Content-Type: application/json' \\")
         print("    -d '{\"question\": \"What does my data say about me?\"}'")
     else:
         print("  ✗ Fix failing checks before proceeding.")
     print()
+
+# ══════════════════════════════════════════════════════════════════
+# SESSION 12.3 HANDOFF — "Resilience & Queuing"
+# ══════════════════════════════════════════════════════════════════
+#
+# What gets ADDED in Session 12.3 (extend, never remove):
+#   JobStatus enum: queued, processing, completed, failed, cancelled
+#   JobRecord Pydantic model: job_id, ticket_id, status, active_node,
+#     partial_result, final_result, error_message, heartbeat timestamps
+#   JobAcceptedResponse: 202 response body with job_id + poll_url
+#   write_job() / read_job() / update_status(): async job store ops
+#   run_chronicle_analysis(): background worker wrapping graph.ainvoke()
+#     writes status at every Chronicle node transition
+#
+# What stays UNCHANGED from Session 12.2:
+#   NODE_LABELS, AGENT_NODES
+#   chronicle_stream_events() — used by /analyze/stream (preserved)
+#   tool_calls / tool_results accumulation pattern
+#   ChronicleState TypedDict fields
+#   build_chronicle_graph() topology
+#   stream_schemas.py event types (public API contract)
+#   All S11.1 / S11.2 constants and functions
+# ══════════════════════════════════════════════════════════════════

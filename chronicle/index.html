@@ -360,8 +360,8 @@
   <header>
     <div class="logo">Chronicle<span>.</span></div>
     <div style="display:flex;gap:10px;align-items:center;">
-      <span class="session-pill">Session 12.3</span>
-      <span style="font-size:12px;color:#475569;">Real MCP Servers + Async Job Queue</span>
+      <span class="session-pill">Session 12.2</span>
+      <span style="font-size:12px;color:#475569;">Streaming Agentic Outputs</span>
     </div>
   </header>
 
@@ -375,9 +375,9 @@
     <span class="progress-sep">›</span>
     <span class="progress-item">✅ S12.1 Gateway + MCP</span>
     <span class="progress-sep">›</span>
-    <span class="progress-item">✅ S12.2 Streaming</span>
+    <span class="progress-item active">🟢 S12.2 Streaming</span>
     <span class="progress-sep">›</span>
-    <span class="progress-item active">🟢 S12.3 Queuing</span>
+    <span class="progress-item">S12.3 Queuing</span>
     <span class="progress-sep">›</span>
     <span class="progress-item">···</span>
   </div>
@@ -418,15 +418,6 @@
         <button class="send-btn" id="sendBtn" onclick="sendQuestion()">
           Analyse →
         </button>
-        <button class="send-btn" id="asyncBtn" onclick="sendQuestionAsync()"
-                style="background:#F59E0B;color:#0F172A;">
-          Queue (202) →
-        </button>
-      </div>
-      <div style="padding:4px 20px 0;font-size:11px;color:#475569;">
-        Queue (202) returns a job_id instantly and polls
-        <code style="color:#94A3B8;">/analyze/jobs/{job_id}</code> —
-        use this once mcp_servers/ are running and a full analysis takes 60-90s.
       </div>
     </div>
 
@@ -547,28 +538,6 @@
         <div id="eventTimeline" style="display:flex;flex-direction:column;gap:6px;max-height:280px;overflow-y:auto;">
           <div style="font-size:12px;color:#475569;">Events appear here during analysis…</div>
         </div>
-      </div>
-
-      <!-- Async Job Queue Card (Session 12.3) -->
-      <div class="dash-card" id="jobStatusCard" style="display:none;">
-        <div class="dash-card-label" style="color:#F59E0B;">Async Job Queue</div>
-        <div class="metrics-row">
-          <span class="metric-label">job_id</span>
-          <span class="metric-value" id="jobId" style="font-size:10px;">—</span>
-        </div>
-        <div class="metrics-row">
-          <span class="metric-label">status</span>
-          <span class="metric-value" id="jobStatus">—</span>
-        </div>
-        <div class="metrics-row">
-          <span class="metric-label">active_node</span>
-          <span class="metric-value" id="jobNode">—</span>
-        </div>
-        <div class="metrics-row">
-          <span class="metric-label">polls</span>
-          <span class="metric-value" id="jobPolls">0</span>
-        </div>
-        <div id="jobResult" style="font-size:11px;color:#94A3B8;margin-top:8px;display:none;white-space:pre-wrap;"></div>
       </div>
 
       <!-- Placeholder: OTel Traces (Session 13.1) -->
@@ -778,131 +747,6 @@
         sendBtn.disabled = false;
         input.disabled   = false;
         input.focus();
-      }
-    }
-
-    // ── Queue Analysis via 202 (Session 12.3) ───────────────────────
-    // POST /analyze/async returns instantly with a job_id; this polls
-    // GET /analyze/jobs/{job_id} until status is completed or failed.
-    async function sendQuestionAsync() {
-      const input    = document.getElementById('questionInput');
-      const question = input.value.trim();
-      if (!question) return;
-
-      const asyncBtn = document.getElementById('asyncBtn');
-      const sendBtn  = document.getElementById('sendBtn');
-      asyncBtn.disabled = true;
-      sendBtn.disabled  = true;
-      input.disabled    = true;
-      input.value       = '';
-
-      renderAgentRows({});
-      addMessage('user', null, question);
-
-      const jobCard = document.getElementById('jobStatusCard');
-      jobCard.style.display = 'block';
-      document.getElementById('jobId').textContent     = 'submitting…';
-      document.getElementById('jobStatus').textContent = 'queued';
-      document.getElementById('jobNode').textContent   = '—';
-      document.getElementById('jobPolls').textContent  = '0';
-      document.getElementById('jobResult').style.display = 'none';
-
-      try {
-        const submitStart = performance.now();
-        const res = await fetch(`${API}/analyze/async`, {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body:    JSON.stringify({
-            question,
-            data_sources: ['spotify', 'finance', 'fitness', 'github', 'journal'],
-            depth:        'standard',
-          }),
-        });
-        const submitMs = Math.round(performance.now() - submitStart);
-        const job      = await res.json();
-
-        if (res.status !== 202) {
-          addMessage('analyst', 'chronicle', `Submit failed: ${JSON.stringify(job)}`, null, true);
-          asyncBtn.disabled = false;
-          sendBtn.disabled  = false;
-          input.disabled    = false;
-          return;
-        }
-
-        addMessage('analyst', 'chronicle',
-          `✓ Queued in ${submitMs}ms — job_id: ${job.job_id.slice(0, 8)}… Polling ${job.poll_url} every ${job.retry_after_seconds}s…`);
-        document.getElementById('jobId').textContent = job.job_id.slice(0, 12) + '…';
-
-        let polls      = 0;
-        let intervalMs = (job.retry_after_seconds || 5) * 1000;
-        const pollMax  = 60;   // ~10+ minutes of polling headroom
-
-        const poll = async () => {
-          if (polls >= pollMax) {
-            addMessage('analyst', 'chronicle', `Polling timeout. Check ${job.poll_url} manually.`, null, true);
-            asyncBtn.disabled = false;
-            sendBtn.disabled  = false;
-            input.disabled    = false;
-            return;
-          }
-          polls++;
-          document.getElementById('jobPolls').textContent = polls;
-
-          try {
-            const statusRes  = await fetch(`${API}${job.poll_url}`);
-            const statusData = await statusRes.json();
-            const status     = statusData.status;
-
-            document.getElementById('jobStatus').textContent = status;
-            document.getElementById('jobStatus').className   = 'metric-value ' + (
-              status === 'completed' ? 'good' : status === 'failed' ? 'bad' : ''
-            );
-            document.getElementById('jobNode').textContent = statusData.active_node || '—';
-
-            if (statusData.active_node) {
-              renderAgentRows({ [statusData.active_node]: 'running' });
-            }
-
-            if (status === 'completed') {
-              const resultEl = document.getElementById('jobResult');
-              resultEl.style.display = 'block';
-              resultEl.textContent   = statusData.final_result || 'No brief generated.';
-
-              addMessage('analyst', 'synthesis', statusData.final_result || 'No brief generated.',
-                `confidence: ${statusData.confidence} · ${statusData.processing_ms}ms · ${(statusData.sources_used || []).join(' · ')}`);
-
-              setMetric('metricWall', (statusData.processing_ms || 0) + 'ms', 'good');
-              setMetric('metricSuccess', '5 / 5', 'good');
-              renderAgentRows(Object.fromEntries(Object.keys(AGENTS).map(k => [k, 'done'])));
-
-              asyncBtn.disabled = false;
-              sendBtn.disabled  = false;
-              input.disabled    = false;
-              return;
-            }
-
-            if (status === 'failed') {
-              addMessage('analyst', 'chronicle', `Analysis failed: ${statusData.error_message}`, null, true);
-              asyncBtn.disabled = false;
-              sendBtn.disabled  = false;
-              input.disabled    = false;
-              return;
-            }
-
-            intervalMs = Math.min(intervalMs * 1.2, 15000);
-            setTimeout(poll, intervalMs);
-          } catch (e) {
-            setTimeout(poll, intervalMs);
-          }
-        };
-
-        setTimeout(poll, intervalMs);
-
-      } catch (e) {
-        addMessage('analyst', 'chronicle', `Submit error: ${e.message}`, null, true);
-        asyncBtn.disabled = false;
-        sendBtn.disabled  = false;
-        input.disabled    = false;
       }
     }
 
