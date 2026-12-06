@@ -14,9 +14,9 @@ This is a multi-session build. Each session extends the previous one without rem
 cd chronicle
 ```
 
-**You need one thing before anything else: a Gemini API key.**
+**You need one thing before anything else: an OpenRouter API key.**
 
-Get one free at [aistudio.google.com](https://aistudio.google.com) → "Get API key" → Create. It's free with generous limits.
+Create an API key in [OpenRouter](https://openrouter.ai/keys).
 
 A `.env.example` template is already there. Copy it to `.env` and drop in your real key:
 
@@ -25,7 +25,8 @@ cp .env.example .env
 ```
 
 ```
-GEMINI_API_KEY=your_actual_key_here
+OPENROUTER_API_KEY=your_actual_key_here
+OPENROUTER_MODEL=openai/gpt-4o-mini
 ```
 
 `.env` is listed in `.gitignore` — it never gets committed, even by accident. Only `.env.example` (with the placeholder, no real key) is meant to be checked in.
@@ -62,7 +63,7 @@ Your prompt will now show `(.venv)`.
 pip install -r requirements.txt
 ```
 
-This installs: FastAPI, uvicorn, aiohttp, pydantic, google-generativeai, langchain-google-genai, langgraph, python-dotenv, certifi.
+This installs: FastAPI, uvicorn, aiohttp, pydantic, langchain-openai, langgraph, python-dotenv, certifi.
 
 ### Step 4 — Confirm your API key is set
 
@@ -73,7 +74,8 @@ cp .env.example .env
 ```
 
 ```
-GEMINI_API_KEY=your_actual_key_here
+OPENROUTER_API_KEY=your_actual_key_here
+OPENROUTER_MODEL=openai/gpt-4o-mini
 ```
 
 ### Step 5 — Run the verification
@@ -103,7 +105,7 @@ Expected output:
     -d '{"question": "What does my data say about me?"}'
 ```
 
-If all 5 checks pass, proceed. (This check runs the full LangGraph swarm and makes real Gemini API calls, so it takes ~15-20 seconds — that's expected, not a hang.)
+If all 5 checks pass, proceed. (This check runs the full LangGraph swarm and makes real OpenAI API calls, so it takes ~15-20 seconds — that's expected, not a hang.)
 
 ### Step 6 — Start the server
 
@@ -132,7 +134,8 @@ cp .env.example .env
 ```
 
 ```
-GEMINI_API_KEY=your_actual_key_here
+OPENROUTER_API_KEY=your_actual_key_here
+OPENROUTER_MODEL=openai/gpt-4o-mini
 ```
 
 ### Step 2 — Build and start
@@ -198,7 +201,7 @@ Once the server is running, you can check each endpoint directly:
 
 - `calculate_chronicle_vram_budget()` — calculates total VRAM needed for all 5 agents at a given precision (FP16, INT4, etc.). Establishes the S11.1 baseline: **90 GB** at uniform FP16.
 
-- `chronicle_infer()` — fires a single async inference request against the Gemini REST API and measures Time to First Token (TTFT) and Time Per Output Token (TPOT).
+- `chronicle_infer()` — fires a single async inference request against OpenRouter using `openai/gpt-4o-mini` and measures Time to First Token (TTFT) and Time Per Output Token (TPOT).
 
 - `run_concurrent_analysis()` — dispatches all 5 agents simultaneously using `asyncio` + `aiohttp`. All agents fire at the same moment. Wall clock time reflects true concurrent load.
 
@@ -307,7 +310,7 @@ S11.3 calibrated max_model_len:        78.2 GB   saved 11.8 GB total
 
 ### Session 12.1 — FastAPI Gateway + MCP Ingestion
 
-**Goal:** Put a real HTTP front door in front of Chronicle. Replace the direct Gemini REST calls with a compiled LangGraph swarm, validate every request before the graph boots, and pull data through an MCP client pool instead of hardcoded prompts.
+**Goal:** Put a real HTTP front door in front of Chronicle. Replace direct OpenRouter REST calls with a compiled LangGraph swarm, validate every request before the graph boots, and pull data through an MCP client pool instead of hardcoded prompts.
 
 **What was built:**
 
@@ -317,11 +320,11 @@ S11.3 calibrated max_model_len:        78.2 GB   saved 11.8 GB total
 
 - `ChronicleState` — a LangGraph `TypedDict` shared across all 5 agent nodes, threading `raw_data`, `sources_live`, `correlations`, `timeline_events`, `honest_analysis`, `final_brief`, `confidence`, and a debug `agent_trace`.
 
-- Five LangGraph node functions (`ingestion_node`, `pattern_node`, `timeline_node`, `brutality_node`, `synthesis_node`) — utility-tier nodes use a cheap/fast `ChatGoogleGenerativeAI` instance, frontier-tier nodes use a slower/higher-quality one, mirroring the S11.2 precision tiers.
+- Five LangGraph node functions (`ingestion_node`, `pattern_node`, `timeline_node`, `brutality_node`, `synthesis_node`) — both utility-tier and frontier-tier nodes use `ChatOpenAI` with `gpt-4o-mini`, with temperature and token settings differing to mirror the S11.2 precision tiers.
 
 - `build_chronicle_graph()` — compiles a linear `StateGraph`: `ingestion → pattern → timeline → brutality → synthesis → END`. Compiled **once** at FastAPI startup via `lifespan`, not per-request.
 
-- `AnalysisRequest` replaced with a `Field`-validated Pydantic model: `question` (1–2000 chars), `data_sources` restricted to a `Literal` of the 5 known sources, `depth` restricted to `quick`/`standard`/`deep`. Invalid requests get a 422 in under a millisecond, before any Gemini call or graph work happens.
+- `AnalysisRequest` replaced with a `Field`-validated Pydantic model: `question` (1–2000 chars), `data_sources` restricted to a `Literal` of the 5 known sources, `depth` restricted to `quick`/`standard`/`deep`. Invalid requests get a 422 in under a millisecond, before any OpenAI call or graph work happens.
 
 - `AnalysisResponse` — the new output contract: `correlations`, `honest_analysis`, `final_brief`, `confidence` (bounded 0–1), `sources_used`, `sources_live`, `processing_ms`, optional `agent_trace`.
 
@@ -331,7 +334,7 @@ S11.3 calibrated max_model_len:        78.2 GB   saved 11.8 GB total
 
 - **Dashboard:** MCP Data Connectors card (live/fallback badge per source), Gateway Status card (session, version, uptime, graph-compiled indicator).
 
-**Session 12.1 verification — 5/5 checks (makes real Gemini calls, ~10-15s):**
+**Session 12.1 verification — 5/5 checks (makes real OpenAI calls, ~10-15s):**
 1. `build_chronicle_graph()` compiles without error
 2. Graph has all 5 Chronicle agent nodes
 3. `MCPClientPool` instantiates correctly
@@ -438,7 +441,7 @@ chronicle/
 
 ## Security — Protecting Your API Key
 
-Chronicle's only secret is `GEMINI_API_KEY`, and it's protected at two levels:
+Chronicle's only secret is `OPENROUTER_API_KEY`, and it's protected at two levels:
 
 - **`.env` is gitignored** — both `.gitignore` (repo root) and `chronicle/.gitignore` exclude `.env`, `.env.*`, `*.pem`, `*.key`, and anything matching `*credentials*.json` or `secrets.*`. Running `git status` should never show `.env` as a trackable file.
 - **`.env.example` is the only file meant to be committed** — it ships with a placeholder (`your_actual_key_here`), never a real key. New setups start with `cp .env.example .env` and fill in the real value locally.
@@ -470,10 +473,11 @@ If you ever suspect a real key was committed to git history, don't just delete t
 
 ## Troubleshooting
 
-**`GEMINI_API_KEY environment variable is not set`**
+**`OPENROUTER_API_KEY environment variable is not set`**
 Open `.env` and make sure the key is set with no quotes and no spaces around `=`:
 ```
-GEMINI_API_KEY=AIza...your_key_here
+OPENROUTER_API_KEY=sk-or-your-key-here
+OPENROUTER_MODEL=openai/gpt-4o-mini
 ```
 
 **`address already in use` on port 8000**

@@ -218,7 +218,7 @@ async def analyze(request: AnalysisRequest):
                          duration, preventing all other requests from making progress.
 
     WHY graph.ainvoke(): Routes through all 5 LangGraph nodes in sequence.
-                         Replaces S11's direct Gemini REST calls per-agent.
+                         Replaces S11's direct OpenRouter REST calls per-agent.
                          State flows through ingestion → pattern → timeline →
                          brutality → synthesis.
 
@@ -433,7 +433,7 @@ async def deployment_config():
         "note": (
             "Model IDs are placeholders. Replace with your AWQ/FP16 "
             "HuggingFace model ID before production deploy. "
-            "Gemini API is used for inference until local vLLM is configured."
+            "OpenRouter gpt-4o-mini is used for inference until local vLLM is configured."
         ),
     }
 
